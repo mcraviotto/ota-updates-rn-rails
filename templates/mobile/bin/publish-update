@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# OTA Update Publisher
+# Builds JS bundles and uploads them to the API as new app releases.
+#
+# Usage:
+#   ./bin/publish-update --platform ios --notes "Bug fixes"
+#   ./bin/publish-update --platform android --notes "New feature"
+#   ./bin/publish-update --platform both --notes "Release notes"
+#
+# Required environment variables:
+#   EXPO_PUBLIC_API_BASE_URL  - API base URL (e.g., https://api.example.com/api/v1)
+#   OTA_ADMIN_TOKEN           - JWT token for an admin user
+#
+# Adapt:
+#   - Change the runtime version extraction if your config file is different
+#   - Change the curl auth header format if your API uses a different auth scheme
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+NC='\033[0m'
+
+# Defaults
+PLATFORM=""
+NOTES=""
+MANDATORY="true"
+
+usage() {
+  echo "Usage: $0 --platform <ios|android|both> [--notes <text>] [--optional]"
+  echo ""
+  echo "Options:"
+  echo "  --platform    Target platform: ios, android, or both (required)"
+  echo "  --notes       Release notes (optional)"
+  echo "  --optional    Mark update as non-mandatory (default: mandatory)"
+  echo "  --help        Show this help message"
+  exit 1
+}
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --platform) PLATFORM="$2"; shift 2 ;;
+    --notes) NOTES="$2"; shift 2 ;;
+    --optional) MANDATORY="false"; shift ;;
+    --help) usage ;;
+    *) echo -e "${RED}Unknown option: $1${NC}"; usage ;;
+  esac
+done
+
+if [[ -z "$PLATFORM" ]]; then
+  echo -e "${RED}Error: --platform is required${NC}"
+  usage
+fi
+
+if [[ "$PLATFORM" != "ios" && "$PLATFORM" != "android" && "$PLATFORM" != "both" ]]; then
+  echo -e "${RED}Error: platform must be ios, android, or both${NC}"
+  exit 1
+fi
+
+# Load .env if present
+if [[ -f "$PROJECT_DIR/.env" ]]; then
+  set -a
+  # shellcheck source=/dev/null
+  source "$PROJECT_DIR/.env"
+  set +a
+fi
+
+API_BASE_URL="${EXPO_PUBLIC_API_BASE_URL:-}"
+ADMIN_TOKEN="${OTA_ADMIN_TOKEN:-}"
+
+if [[ -z "$API_BASE_URL" ]]; then
+  echo -e "${RED}Error: EXPO_PUBLIC_API_BASE_URL not set${NC}"
+  exit 1
+fi
+
+if [[ -z "$ADMIN_TOKEN" ]]; then
+  echo -e "${RED}Error: OTA_ADMIN_TOKEN not set${NC}"
+  echo "Generate a token by logging in as admin:"
+  echo "  curl -X POST \$API_URL/auth/login -H 'Content-Type: application/json' -d '{\"email\":\"...\",\"password\":\"...\"}'"
+  exit 1
+fi
+
+# Get runtime version from app.config.ts
+# Adapt this if your config uses a different format
+RUNTIME_VERSION=$(node -e "
+  const path = require('path');
+  process.chdir('$PROJECT_DIR');
+  const config = require('./app.config.ts').default({ config: {} });
+  console.log(config.runtimeVersion || config.version || '1.0.0');
+" 2>/dev/null || echo "1.0.0")
+
+echo -e "${GREEN}=== OTA Update Publisher ===${NC}"
+echo "Platform:        $PLATFORM"
+echo "Runtime Version: $RUNTIME_VERSION"
+echo "Mandatory:       $MANDATORY"
+echo "Notes:           ${NOTES:-"(none)"}"
+echo ""
+
+cd "$PROJECT_DIR"
+
+upload_bundle() {
+  local plat=$1
+  local bundle_path="$PROJECT_DIR/dist/bundles/${plat}-*.js"
+
+  # Find the actual bundle file
+  local bundle_file
+  bundle_file=$(ls $bundle_path 2>/dev/null | head -1)
+
+  if [[ -z "$bundle_file" || ! -f "$bundle_file" ]]; then
+    echo -e "${RED}Error: No ${plat} bundle found in dist/bundles/${NC}"
+    return 1
+  fi
+
+  echo -e "${YELLOW}Uploading ${plat} bundle: $(basename "$bundle_file")${NC}"
+
+  local response
+  response=$(curl -s -w "\n%{http_code}" \
+    -X POST "${API_BASE_URL}/app_releases" \
+    -H "Authorization: Bearer ${ADMIN_TOKEN}" \
+    -F "platform=${plat}" \
+    -F "runtime_version=${RUNTIME_VERSION}" \
+    -F "bundle=@${bundle_file};type=application/javascript" \
+    -F "release_notes=${NOTES}" \
+    -F "is_mandatory=${MANDATORY}")
+
+  local http_code
+  http_code=$(echo "$response" | tail -1)
+  local body
+  body=$(echo "$response" | sed '$d')
+
+  if [[ "$http_code" == "201" ]]; then
+    local version
+    version=$(echo "$body" | node -e "
+      let d='';process.stdin.on('data',c=>d+=c);
+      process.stdin.on('end',()=>{
+        const r=JSON.parse(d);
+        console.log(r.app_release?.bundle_version || 'unknown');
+      });
+    " 2>/dev/null || echo "unknown")
+    echo -e "${GREEN}✓ ${plat} bundle v${version} published successfully${NC}"
+  else
+    echo -e "${RED}✗ Failed to upload ${plat} bundle (HTTP ${http_code})${NC}"
+    echo "$body"
+    return 1
+  fi
+}
+
+# Step 1: Build bundles
+echo -e "${YELLOW}Building JS bundles...${NC}"
+npx expo export --output-dir dist/ 2>&1
+echo -e "${GREEN}✓ Bundles built${NC}"
+echo ""
+
+# Step 2: Upload
+if [[ "$PLATFORM" == "both" ]]; then
+  upload_bundle "ios"
+  echo ""
+  upload_bundle "android"
+else
+  upload_bundle "$PLATFORM"
+fi
+
+echo ""
+echo -e "${GREEN}=== Done ===${NC}"
